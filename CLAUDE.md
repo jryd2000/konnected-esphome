@@ -48,6 +48,48 @@ Reusable YAML modules that provide specific features:
 
 **mdns** - Modified mDNS component for Konnected service advertisement
 
+**gdo_selftest** - Hardware self-test firmware for the GDO blaQ and GDO White, used only by the
+`garage-door-GDOv2-*-selftest.yaml` configs (see below). `model:` picks the test class:
+`GDOv2-Q` (default; `gdo_selftest.cpp`, drives the bus UART directly, not via gdolib) or
+`GDOv2-S` (`gdo_white_selftest.cpp`). Both share `selftest_base.cpp`: the report, harness
+attempts, WiFi scan. The White class is wrapped in `#ifdef USE_SENSOR` because every .cpp and
+.h in the component is compiled into the blaQ build too, where no sensor component exists.
+
+## Self-Test Firmware (GDOv2-Q, GDOv2-S)
+
+`garage-door-GDOv2-Q-selftest.yaml` (blaQ) and `garage-door-GDOv2-S-selftest.yaml` (White) are
+*not* customer firmware. cli-flash-tool (`konnected-io/cli-flash-tool`, mode "Self-test +
+flash") writes one to a unit (returned or new), reads the result over USB, then erases it and
+writes the stock release. Each release publishes them as
+`konnected-esphome-selftest-GDOv2-{Q,S}-<ver>.bin` (the slugs deliberately don't start with
+`garage-door-GDOv2-`, so prefix-matching tools can't grab them). Neither is ever in an ESP Web
+Tools manifest.
+
+- **blaQ: no opener needed.** The Security+ wire is one shared line and the blaQ hears its own
+  TX, so a harness (12V barrel jack plus a 2.2kΩ pull-up from that 12V to the data terminal,
+  ground to ground) lets it loop bytes back: `bus_idle`, `echo_1200_8e1` (Sec+1.0),
+  `echo_9600_8n1` (Sec+2.0). Without the pull-up the line reads 0V, which looks the same as a
+  bus held low.
+- **White: range box + terminal block.** The VL53L0X must read a box of known height (140mm)
+  steadily: `range_sensor`. A press-on block wires DOOR across IN/GND and STR- straight to IN
+  (STR is low-side: STR+ is always 12V, STR- sinks when on and floats when off). Either output pulls IN
+  closed, so `relay_close` / `relay_open` / `str_on` / `str_off` switch one output at a
+  time (never both) and watch IN; `relay_close` also waits for the block to land. IN keeps its pull-up, so a slipped block reads *open*. Only the
+  "closed" checks prove contact, and the "open" checks sit between them.
+- **Hand-held harness.** After boot each unit plays a "ready" tone and waits (45s, re-prompting
+  every 10s) for the harness. The White waits for the box first, plays "got it", then "ready"
+  again for the block. Contact is a steady level for 300ms: the blaQ's pull-up, or the White's
+  IN pulled closed by the relay. A failed attempt plays a "re-apply" tone and
+  retries, up to 3 attempts. Only the last attempt's results are reported.
+- **Report contract.** `KTEST <name> <PASS|FAIL|INFO> <detail>` lines between
+  `KTEST BEGIN format=N fw=... mac=... model=GDOv2-?` / `KTEST END <verdict>`, re-printed every
+  3s, with `KTEST STATUS <text>` progress lines. Prompts contain "waiting for harness" or
+  "re-apply", and cli-flash-tool keys its "APPLY HARNESS" banner off those words.
+  `REPORT_FORMAT` in `selftest_base.cpp` must match `SelfTestReport::FORMAT` in cli-flash-tool.
+  Change both together, and bump it when the shape or meaning of a line changes.
+- The LEDs and buzzer can't check themselves: after the tests it loops blue LED → white
+  warning LEDs → beep for the operator to confirm.
+
 ### Component Pattern
 Each component subfolder follows ESPHome's component structure:
 - `__init__.py` - Python code for YAML schema validation and C++ code generation
@@ -83,6 +125,77 @@ external_components:
 ```
 
 Comment out the corresponding remote `external_components` reference when testing local changes.
+
+## Tests
+
+**Policy: every bug fix and every new feature comes with a test.**
+
+- **Bug fix:** the test must fail on the code before the fix and pass with it. Run it both ways
+  and say so in the PR. A test that was never seen failing doesn't prove the fix.
+- **Feature:** test the behavior it adds, plus any existing behavior it must keep. Example: #158
+  fixed dropped door-state publishes and also pinned the MQTT travel throttling the old guard
+  existed for.
+- **Not unit-testable** (UART timing, RF, a physical sensor): write the bench procedure in the PR
+  and put reusable tooling in `test/bench/`.
+- **YAML-only change:** `esphome config` + `esphome compile` of each affected top-level config.
+
+### Host-side unit tests (`test/unit/`)
+
+One directory per suite, each with a `Makefile` whose default target builds and runs it.
+CI (`.github/workflows/unit-tests.yml`) runs every `test/unit/*/` on PRs touching
+`components/` or `test/unit/`. A new suite needs no workflow change.
+
+```bash
+make -C test/unit/secplus_gdo_cover                     # run one suite
+make -C test/unit/secplus_gdo_cover COVER_DIR=/tmp/old  # run it against another copy of the code
+```
+
+How a suite works (`secplus_gdo_cover` is the model to copy):
+
+- It compiles the **real** component `.cpp` against stubs in `stubs/`. Those are minimal stand-ins
+  for `esphome/core/*.h`, `esphome/components/<x>/<x>.h` and gdolib's `gdo.h`, so it needs no
+  ESP-IDF or hardware. Stub only what the code under test uses. Keep the names and signatures the
+  real ones have, and gdolib's enum values. A real API change is caught by `esphome compile`, not
+  by the stubs.
+- Stubs record side effects for assertions. `Cover::publish_state()` appends to `published` (what
+  the API/MQTT/web clients would see). `Component::set_timeout()` stores the callback until the
+  test calls `fire_timeout(name)`. `fake_gdo.cpp` counts commands sent and serves a status the
+  test sets.
+- Build the suite once per compile-time variant that changes behavior. The cover suite builds with
+  and without `-DUSE_MQTT`, because `packages/konnected-cloud.yaml` adds `mqtt:` to every
+  app-provisioned unit.
+- Prove a bug fix red-then-green by extracting the unfixed code and pointing the suite at it:
+  `git archive <old-rev> components | tar -x -C /tmp/old` then
+  `make ... COVER_DIR=/tmp/old/components/secplus_gdo/cover BUILD=/tmp/old-build`.
+- Build locally with Apple clang (`c++`). Homebrew `g++-15` can't find the macOS SDK headers. CI
+  uses `g++` on Ubuntu. The Makefile passes `-Wno-inconsistent-missing-override` because the
+  component's `control()` lacks `override` (clang warns, gcc doesn't).
+
+### Bench tools (`test/bench/`)
+
+- `cover_watch.py <ip> [--expect open|closed]` follows the cover over the native API, as Home
+  Assistant would. It reconnects through reboots and prints a VERDICT 10s after `Synced` turns on.
+  It also counts cover updates per move: 2 per move with `mqtt:`, about 2 a second without. Run it
+  with ESPHome's Python, which has `aioesphomeapi`:
+  `"$(brew --prefix esphome)/libexec/bin/python" test/bench/cover_watch.py <ip>`.
+- `close_cycle.py <ip> [--cycles N] [--fault ...] [--expect-revert]` closes the door from the API
+  N times, as an app close (optimistic CLOSING, pre-close warning, close watchdog). It logs each
+  cover state and motor change against time since the close, and flags `FALSE-OPEN`: the cover
+  read Open during a close that ended CLOSED (issue #166). `--fault` needs gdolib built with
+  `gdolib-bench-faults.patch` (header in the patch says how). It can lose the CLOSING update,
+  lose CLOSING and the motor frame, or swallow the close so the opener "refuses" it.
+- gdolib measures `close_ms` once (CLOSING → CLOSED, only while it is 0) and keeps it until
+  "Reset door timings". A unit moved between openers can hold a stale value: 06ef94 had
+  5587ms for a door that measures 11854ms. On that Sec+2.0 opener, a close takes ~1.2s from
+  command to CLOSING, ~2.5s to motor ON, and 13.0s to CLOSED.
+- To get `USE_MQTT` in a bench build without a broker, add
+  `mqtt: {broker: 127.0.0.1, discovery: false, reboot_timeout: 0s}`. `reboot_timeout: 0s` is
+  required: the default 15min reboots a unit that can't reach its broker.
+- Bench configs built off the top-level template must declare gdolib themselves
+  (`esp32: framework: components: [{name: gdolib, source: ..., ref: v1.3.0}]`). The packages
+  don't, and the build fails with `gdo.h: No such file or directory`.
+- ESPHome 2026.x logs cover publishes (`'Garage Door' >>`) at VERBOSE. Use `logger: level: VERBOSE`,
+  `initial_level: DEBUG` and `logs: {cover: VERBOSE}` to see them without the rest of VERBOSE.
 
 ## Device Web UI (`web/gdo-blaq/`)
 
